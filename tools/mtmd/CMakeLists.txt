@@ -17,6 +17,7 @@ add_library(mtmd
             models/cogvlm.cpp
             models/conformer.cpp
             models/glm4v.cpp
+            models/glm-ocr.cpp
             models/internvl.cpp
             models/kimivl.cpp
             models/kimik25.cpp

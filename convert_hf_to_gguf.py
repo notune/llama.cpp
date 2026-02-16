@@ -4603,6 +4603,73 @@ class Glm4VVisionModel(Qwen3VLVisionModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("GlmOcrForConditionalGeneration")
+class GlmOcrVisionModel(Glm4VVisionModel):
+    def set_gguf_parameters(self):
+        MmprojModel.set_gguf_parameters(self)
+        assert self.hparams_vision is not None
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.GLM_OCR)
+        self.gguf_writer.add_vision_use_silu(True)
+
+        rms_norm_eps = self.hparams_vision.get("rms_norm_eps", 1e-5)
+        self.gguf_writer.add_vision_attention_layernorm_eps(rms_norm_eps)
+
+        merge_size = self.hparams_vision.get("spatial_merge_size", 2)
+        self.gguf_writer.add_vision_spatial_merge_size(int(merge_size))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Skip text model tensors
+        if name.startswith("model.language_model.") or name.startswith("lm_head."):
+            return
+
+        # Strip model.visual. -> visual.
+        if name.startswith("model.visual."):
+            name = name.replace("model.visual.", "visual.", 1)
+
+        # Handle merger tensors directly (GLM-OCR merger uses proj, not linear_fc)
+        if name.startswith("visual.merger."):
+            yield from ModelBase.modify_tensors(self, data_torch, name, bid)
+            return
+
+        # Handle downsample Conv2D
+        if name.startswith("visual.downsample."):
+            yield from ModelBase.modify_tensors(self, data_torch, name, bid)
+            return
+
+        # Handle post_layernorm
+        if name.startswith("visual.post_layernorm."):
+            yield from ModelBase.modify_tensors(self, data_torch, name, bid)
+            return
+
+        # Handle patch_embed - split Conv3D into 2 Conv2Ds
+        if name == "visual.patch_embed.proj.weight":
+            c1, c2, kt, _, _ = data_torch.shape
+            del c1, c2
+            if kt != 2:
+                raise ValueError("Only temporal_patch_size=2 is supported")
+            yield (gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_ENC_EMBD_PATCH] + ".weight", data_torch[:, :, 0, ...])
+            yield (gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_ENC_EMBD_PATCH] + ".weight.1", data_torch[:, :, 1, ...])
+            return
+
+        if name == "visual.patch_embed.proj.bias":
+            yield (gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.V_ENC_EMBD_PATCH] + ".bias", data_torch)
+            return
+
+        # Handle fused QKV → split into Q, K, V
+        if ".attn.qkv." in name:
+            # Split [3*hidden_size, hidden_size] into Q, K, V
+            q, k, v = data_torch.chunk(3, dim=0)
+            suffix = name.split("qkv.")[-1]  # "weight" or "bias"
+            name_base = name.rsplit(".qkv.", 1)[0]
+            yield from ModelBase.modify_tensors(self, q, f"{name_base}.q.{suffix}", bid)
+            yield from ModelBase.modify_tensors(self, k, f"{name_base}.k.{suffix}", bid)
+            yield from ModelBase.modify_tensors(self, v, f"{name_base}.v.{suffix}", bid)
+            return
+
+        # All other vision tensors (norms, attention proj, FFN, q_norm, k_norm)
+        yield from ModelBase.modify_tensors(self, data_torch, name, bid)
+
+
 @ModelBase.register("Qwen3VLForConditionalGeneration")
 class Qwen3VLTextModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.QWEN3VL
@@ -8765,6 +8832,105 @@ class Glm4Model(TextModel):
                 data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_head, head_dim, self.partial_rotary_factor)
             if name.endswith(("k_proj.weight", "k_proj.bias")):
                 data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_kv_head, head_dim, self.partial_rotary_factor)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("GlmOcrForConditionalGeneration")
+class GlmOcrModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.GLM_OCR
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rope_parameters = self.hparams.get("rope_parameters", {})
+        self.partial_rotary_factor = self.rope_parameters.get("partial_rotary_factor", 1.0)
+
+    def set_vocab(self):
+        # GLM-OCR uses the new "tokenizers" backend (tokenizer_class: TokenizersBackend)
+        # which AutoTokenizer doesn't recognize - load tokenizer.json directly instead
+        from transformers import PreTrainedTokenizerFast
+
+        tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(self.dir_model / 'tokenizer.json'))
+        vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
+        assert max(tokenizer.vocab.values()) < vocab_size
+
+        tokpre = self.get_vocab_base_pre(tokenizer)
+
+        reverse_vocab = {id_: tok for tok, id_ in tokenizer.vocab.items()}
+        added_vocab = tokenizer.get_added_vocab()
+
+        tokens: list[str] = []
+        toktypes: list[int] = []
+
+        for i in range(vocab_size):
+            if i not in reverse_vocab:
+                tokens.append(f"[PAD{i}]")
+                toktypes.append(gguf.TokenType.UNUSED)
+            elif reverse_vocab[i] in added_vocab:
+                tokens.append(reverse_vocab[i])
+                if self.does_token_look_special(reverse_vocab[i]):
+                    toktypes.append(gguf.TokenType.CONTROL)
+                else:
+                    toktypes.append(gguf.TokenType.USER_DEFINED)
+            else:
+                tokens.append(reverse_vocab[i])
+                toktypes.append(gguf.TokenType.NORMAL)
+
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab._set_special_token("bos", added_vocab["[gMASK]"])
+        special_vocab._set_special_token("eos", added_vocab["<|endoftext|>"])
+        special_vocab._set_special_token("eot", added_vocab["<|user|>"])
+        special_vocab._set_special_token("unk", added_vocab["<|endoftext|>"])
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        head_dim = self.hparams.get("head_dim", self.hparams["hidden_size"] // self.hparams["num_attention_heads"])
+        self.gguf_writer.add_rope_dimension_count(int(head_dim * self.partial_rotary_factor))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Skip vision tensors (handled by GlmOcrVisionModel)
+        if name.startswith("model.visual."):
+            return
+
+        # Skip MTP (Multi-Token Prediction) layers beyond the decoder block count
+        if bid is not None and bid >= self.block_count:
+            return
+
+        # Skip MTP training-only tensors within regular layers
+        if any(x in name for x in ("eh_proj", "shared_head", "enorm", "hnorm")):
+            if "layers." in name:
+                return
+
+        # Skip embed_tokens inside layers (MTP layers)
+        if "layers." in name and ".embed_tokens." in name:
+            return
+
+        # Strip language_model prefix, keeping model. prefix for tensor mapping
+        if "language_model." in name:
+            name = name.replace("language_model.", "")
+
+        # Split fused gate_up_proj into separate gate and up projections
+        if "gate_up_proj" in name:
+            gate, up = data_torch.chunk(2, dim=0)
+            yield from super().modify_tensors(gate, name.replace("gate_up_proj", "gate_proj"), bid)
+            yield from super().modify_tensors(up, name.replace("gate_up_proj", "up_proj"), bid)
+            return
+
+        # Permute Q/K weights for M-RoPE (normal→neox ordering)
+        n_head = self.hparams["num_attention_heads"]
+        n_kv_head = self.hparams["num_key_value_heads"]
+        n_embd = self.hparams["hidden_size"]
+        head_dim = self.hparams.get("head_dim", n_embd // n_head)
+        if name.endswith(("q_proj.weight", "q_proj.bias")):
+            data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_head, head_dim, self.partial_rotary_factor)
+        if name.endswith(("k_proj.weight", "k_proj.bias")):
+            data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_kv_head, head_dim, self.partial_rotary_factor)
+
         yield from super().modify_tensors(data_torch, name, bid)
 
 
